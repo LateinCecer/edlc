@@ -623,7 +623,7 @@ impl ConstEval {
                     if value != prev.as_data() {
                         // value is not eval (direct byte comparison)
                         // assume that the value can only be known at runtime
-                        let changed = matches!(view.get(), Some(ConstEvalState::Runtime));
+                        let changed = !matches!(view.get(), Some(ConstEvalState::Runtime));
                         view.set(ConstEvalState::Runtime);
                         changed
                     } else {
@@ -912,13 +912,14 @@ impl ConstEval {
         // only visit non-stale blocks
         let mut visited = HashSet::new();
         let mut worklist = VecDeque::from([cfg.root()]);
+        visited.insert(cfg.root());
 
         let mut report = Report::default();
         while let Some(block_ref) = worklist.pop_front() {
-            visited.insert(block_ref);
             let block = cfg.get_block(&block_ref).unwrap();
             block.down_link().iter().for_each(|child| if !visited.contains(child) {
                 worklist.push_back(*child);
+                visited.insert(*child);
             });
 
             if self.state.map.get(block_ref.0).map_or(true, |s| s.computation_counter == 0) {
@@ -1409,7 +1410,7 @@ impl MirFlowGraph {
     }
 
     fn reduce_const_branching(&mut self, consts: &ConstEval) {
-        'outer: for block in self.blocks.iter_mut() {
+        for block in self.blocks.iter_mut() {
             match &block.seal {
                 Seal::Cond { cond, then_target, else_target, debug } => {
                     if let Some(c) = consts.get_constant_value(cond) {
@@ -1421,15 +1422,28 @@ impl MirFlowGraph {
                     }
                 }
                 Seal::Switch { cond, targets, default, debug } => {
-                    if let Some(c) = consts.get_constant_value(cond) {
-                        for target in targets.iter() {
-                            let match_value = consts.get_constant_value(&target.match_value).unwrap();
-                            if match_value == c {
-                                block.seal = Seal::Jump(target.block_call.clone(), debug.clone());
-                                break 'outer;
+                    let Some(c) = consts.get_constant_value(cond) else {
+                        continue;
+                    };
+                    // Match arms are checked in order (mirroring `process_block`). If an arm's
+                    // match value is not a compile-time constant before a matching arm is found,
+                    // the taken branch is not decidable and the switch is kept as is.
+                    let mut selected = Some(default);
+                    for target in targets.iter() {
+                        match consts.get_constant_value(&target.match_value) {
+                            Some(match_value) if match_value == c => {
+                                selected = Some(&target.block_call);
+                                break;
+                            }
+                            Some(_) => (),
+                            None => {
+                                selected = None;
+                                break;
                             }
                         }
-                        block.seal = Seal::Jump(default.clone(), debug.clone());
+                    }
+                    if let Some(call) = selected {
+                        block.seal = Seal::Jump(call.clone(), debug.clone());
                     }
                 }
                 _ => ()
@@ -1441,12 +1455,21 @@ impl MirFlowGraph {
     /// Resolves the comptime call parameters in all function calls.
     /// As these parameters must be known at compile time, this should be executed after const
     /// propagation.
+    ///
+    /// Only blocks that the constant-folding worklist actually reached are considered. A block
+    /// behind a condition that folds to a known value is never visited by the worklist, so the
+    /// comptime arguments of calls inside it are legitimately absent from the constant table.
+    /// Such blocks are removed by dead code elimination afterwards (see
+    /// [ConstEval::validate_comptime_context] for the same reasoning).
     pub fn insert_comptime_call_parameters<B: Backend>(
         &self,
         func_reg: &mut MirFuncRegistry<B>,
         eval: &ConstEval,
     ) -> Result<(), ConstError> {
-        for block in self.blocks.iter() {
+        for (block_ref, block) in self.blocks.iter().enumerate() {
+            if eval.state.map.get(block_ref).map_or(true, |s| s.computation_counter == 0) {
+                continue; // block was never reached by the const-eval worklist -> dead code
+            }
             for statement in block.statements.iter() {
                 let Statement::VarDef { value, .. } = statement else {
                     continue;
@@ -1636,62 +1659,46 @@ impl MirFlowGraph {
                 }
             }
             Seal::Switch { cond, targets, default, debug: _ } => {
-                // if the condition is known at compile time, we can execute the jump directly
-                if const_eval.block_frame.is_avail(cond, &const_eval.borrow_graph) {
-                    // condition is known at comptime
+                // Try to decide the taken branch at compile time. Match arms are checked in
+                // order; if an arm whose match value is not available in this frame is
+                // encountered before a matching arm, the branch cannot be decided and the
+                // switch is treated like one with a runtime condition (all targets are followed).
+                // Bailing out without following any target would leave every successor
+                // unreached by the worklist and silently exclude it from const evaluation.
+                let selected = if const_eval.block_frame.is_avail(cond, &const_eval.borrow_graph) {
                     let (cond_range, cond_ty) = stack_frame.get_offset(cond, vm).unwrap();
-                    let cond_data = vm.get_data(cond_range.clone(), cond_ty);
+                    let cond_data = vm.get_data(cond_range, cond_ty);
 
+                    let mut selected = Some(default);
                     for target in targets.iter() {
-                        // value **must** be known
                         if !const_eval.block_frame
                             .is_avail(&target.match_value, &const_eval.borrow_graph) {
-
-                            report_comptime_unknown(target.match_value);
-                            return Ok(());
+                            selected = None;
+                            break;
                         }
 
                         // get match value and compare to constant input condition
                         let (target_range, target_ty) = stack_frame
                             .get_offset(&target.match_value, vm).unwrap();
-                        if vm.get_data(target_range.clone(), target_ty) == cond_data {
-                            // data matches!
-                            output_builder.insert_call(
-                                &target.block_call,
-                                &const_eval.block_frame,
-                                vm,
-                                stack_frame,
-                                reg,
-                            );
-                            const_eval.state.map
-                                .get_mut(current_block.0)
-                                .unwrap()
-                                .set_output_values(output_builder.build());
-
-                            // const_eval.transfer_block_call(
-                            //     &target.block_call, self, vm, stack_frame, reg);
-                            // current_block = target.block_call.target;
-                            // if !work_list.contains(&target.block_call.target) {
-                                work_list.push_back(target.block_call.target);
-                            // }
-                            return Ok(()); // continue execution in the new block
+                        if vm.get_data(target_range, target_ty) == cond_data {
+                            selected = Some(&target.block_call);
+                            break;
                         }
                     }
+                    selected
+                } else {
+                    None
+                };
 
+                if let Some(call) = selected {
+                    // branch is known at compile time -> continue only in the selected block
                     output_builder.insert_call(
-                        default, &const_eval.block_frame, vm, stack_frame, reg);
+                        call, &const_eval.block_frame, vm, stack_frame, reg);
                     const_eval.state.map
                         .get_mut(current_block.0)
                         .unwrap()
                         .set_output_values(output_builder.build());
-
-                    // none of the match branches caught the condition.
-                    // continue in default branch
-                    // const_eval.transfer_block_call(default, self, vm, stack_frame, reg);
-                    // current_block = default.target;
-                    // if !work_list.contains(&default.target) {
-                    work_list.push_back(default.target);
-                    // }
+                    work_list.push_back(call.target);
                 } else {
                     // if !state_changed {
                     //     return; // don't continue updating the children if the const state

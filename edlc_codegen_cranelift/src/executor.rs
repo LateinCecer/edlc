@@ -2535,6 +2535,40 @@ fn test() {
         Ok(())
     }
 
+    /// Regression test for the const-eval "Value $x is not resolvable at compile-time" error
+    /// raised by `insert_comptime_call_parameters`.
+    ///
+    /// A call with `comptime` arguments inside a branch whose condition folds to a known value is
+    /// never visited by the const-eval worklist, so its comptime argument values are absent from
+    /// the constant table. Before the fix, `insert_comptime_call_parameters` still inspected that
+    /// dead block and rejected the (perfectly valid) program. In real code this typically shows up
+    /// in hybrid functions, where a branch is only dead for some instantiations.
+    #[test]
+    fn test_const_eval_dead_branch_comptime_call() -> Result<(), anyhow::Error> {
+        let _ = setup_logger();
+        let mut compiler = CraneliftJIT::<()>::default();
+        compiler.init()?;
+        setup_print(&mut compiler)?;
+        compiler.compiler.prepare_module(&vec!["std"].into())?;
+        compiler.compile_module(vec!["test"].into(), inline_code!(r#"
+fn inner(comptime n: usize) -> usize {
+    n
+}
+
+fn test() -> usize {
+    if false {
+        inner(3usize)
+    } else {
+        0usize
+    }
+}
+        "#))?;
+
+        let prog: extern "C" fn() -> usize = compiler.get_named_function(inline_code!("test"))?;
+        assert_eq!(prog(), 0);
+        Ok(())
+    }
+
     /// Test that calling methods on data behind a reference works.
     #[test]
     fn test_method_on_reference() -> Result<(), anyhow::Error> {
